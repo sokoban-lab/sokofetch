@@ -29,7 +29,7 @@ use clap::{Args, Parser, Subcommand};
 use indicatif::{ProgressBar, ProgressStyle};
 
 use crate::sites::{
-    Collection, CollectionRef, Level, LevelRef, Outcome, Scope, Site, SkipKind, Target, Work,
+    Collection, CollectionRef, Level, LevelRef, Outcome, Site, SkipKind, Target, Work,
 };
 
 /// Fetch levels of a collection from a Sokoban website and write an XSB level
@@ -53,10 +53,10 @@ enum Command {
 /// What every request-making subcommand shares.
 #[derive(Debug, Args)]
 struct Connection {
-    /// Collection path, or the page URL it appears in. What a path may look
-    /// like is the site's business — see `docs/api/` — and it may name one
-    /// level instead of a collection
-    #[arg(value_name = "COLLECTION")]
+    /// The page URL to read. Which pages a site has is its business — see
+    /// `docs/api/` — and one URL may name a single level instead of a
+    /// collection
+    #[arg(value_name = "URL")]
     collection: String,
 
     /// Seconds to sleep between requests (Sokoban Online's robots.txt asks
@@ -80,7 +80,8 @@ struct FetchArgs {
     #[command(flatten)]
     connection: Connection,
 
-    /// Output file (default: `<COLLECTION>` with '/' replaced by '-'.txt)
+    /// Output file (default: the URL's path with '/' replaced by '-', plus
+    /// `.txt`)
     #[arg(short, long, value_name = "FILE")]
     output: Option<PathBuf>,
 
@@ -196,15 +197,9 @@ impl SkipBreakdown {
 }
 
 /// Default output name: path segments joined with `-`, so collections of
-/// different authors cannot silently overwrite each other. The unnamed
-/// collection gets a `-page` suffix rather than a dangling `-`.
+/// different authors cannot silently overwrite each other.
 fn default_output(target: &Target) -> PathBuf {
-    match target {
-        Target::Collection(collection) if collection.scope == Scope::Page => {
-            PathBuf::from(format!("{}-page.txt", collection.path.replace('/', "-")))
-        }
-        _ => PathBuf::from(format!("{}.txt", target.path().replace('/', "-"))),
-    }
+    PathBuf::from(format!("{}.txt", target.path().replace('/', "-")))
 }
 
 fn run(site: &dyn Site, command: Command, stop: &Arc<AtomicBool>) -> anyhow::Result<ExitCode> {
@@ -286,30 +281,13 @@ fn info_level(site: &dyn Site, level: &LevelRef) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Describe a collection: the levels sitting directly on its page, or its
-/// groups followed by those levels.
+/// Describe a collection: its groups, then the levels sitting directly on its
+/// page.
 fn info_collection(site: &dyn Site, target: &CollectionRef) -> anyhow::Result<()> {
     let spinner = ProgressBar::new_spinner();
     spinner.enable_steady_tick(Duration::from_millis(100));
     let collection = site.inspect(target, &spinner)?;
     spinner.finish_and_clear();
-
-    if target.scope == Scope::Page {
-        if collection.own.is_empty() {
-            anstream::println!("{} · no levels directly on the page", collection.name);
-            anstream::println!("  {}", collection.page);
-            return Ok(());
-        }
-        anstream::println!(
-            "{} · {} levels directly on the page",
-            collection.name,
-            collection.own.len()
-        );
-        anstream::println!("  {}", collection.page);
-        anstream::println!();
-        print_ids(&collection.own, 2);
-        return Ok(());
-    }
 
     if collection.groups.is_empty() {
         // No sub-packs to summarise, so the levels themselves are the summary —
@@ -449,8 +427,6 @@ fn fetch_and_write(
             match target {
                 Target::Level(level) =>
                     format!("--limit 0 leaves nothing to fetch of {}", level.path),
-                Target::Collection(collection) if collection.scope == Scope::Page =>
-                    format!("no levels sit directly on the page of {}", collection.path),
                 Target::Collection(collection) => {
                     format!("pack {} holds no puzzles", collection.path)
                 }
@@ -745,23 +721,14 @@ mod tests {
 
     #[test]
     fn default_output_joins_path_segments() {
-        let collection = |path: &str, scope: Scope| {
-            default_output(&Target::Collection(CollectionRef {
-                path: path.into(),
-                scope,
-            }))
-        };
-        assert_eq!(collection("t1024", Scope::All), PathBuf::from("t1024.txt"));
+        let collection =
+            |path: &str| default_output(&Target::Collection(CollectionRef { path: path.into() }));
+        assert_eq!(collection("t1024"), PathBuf::from("t1024.txt"));
         assert_eq!(
-            collection("t1024/corner-set", Scope::All),
+            collection("t1024/corner-set"),
             PathBuf::from("t1024-corner-set.txt")
         );
-        assert_eq!(collection("a/b/c", Scope::All), PathBuf::from("a-b-c.txt"));
-        // the unnamed collection never shares a file with the whole author
-        assert_eq!(
-            collection("t1024", Scope::Page),
-            PathBuf::from("t1024-page.txt")
-        );
+        assert_eq!(collection("a/b/c"), PathBuf::from("a-b-c.txt"));
         // a level names itself, so it never collides with its collection's file
         assert_eq!(
             default_output(&Target::Level(
@@ -837,9 +804,15 @@ mod tests {
         dir
     }
 
+    /// The page URL for `path` on the site the mock stands in for. The tool
+    /// addresses every site by URL, so a test says which page it means.
+    fn page(path: &str) -> String {
+        format!("https://www.sokobanonline.com/play/community/{path}")
+    }
+
     fn connection(collection: &str) -> Connection {
         Connection {
-            collection: collection.to_owned(),
+            collection: page(collection),
             delay: 0.0,
             timeout: 5.0,
         }
@@ -1327,23 +1300,28 @@ mod tests {
     }
 
     #[test]
-    fn run_unnamed_collection_fetches_only_the_levels_on_the_page() {
-        let dir = scratch_dir("unnamed");
+    fn run_a_player_page_takes_its_sub_packs_and_its_own_levels() {
+        let dir = scratch_dir("player-page");
         let out = dir.join("out.txt");
         let (server, site, stop) = mock(page_levels_handler());
         assert_eq!(
-            run(&site, fetch_cmd("t1024/", &out), &stop).unwrap(),
+            run(&site, fetch_cmd("t1024", &out), &stop).unwrap(),
             ExitCode::SUCCESS
         );
         assert_eq!(
             server.calls(),
-            ["/packs/by-path/community/t1024?page=1", "/puzzles/99"],
-            "the sub-pack is neither listed nor fetched"
+            [
+                "/packs/by-path/community/t1024?page=1",
+                "/packs/by-path/community/t1024/corner-set?page=1",
+                "/puzzles/11",
+                "/puzzles/99"
+            ],
+            "the page and everything below it, sub-pack first"
         );
         let text = std::fs::read_to_string(&out).expect("output file");
-        assert!(text.contains("; 1 XSB levels"));
+        assert!(text.contains("; 2 XSB levels"));
+        assert!(text.contains("Title: p11\n"));
         assert!(text.contains("Title: p99\n"));
-        assert!(!text.contains("Title: p11"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1363,16 +1341,16 @@ mod tests {
                 "/puzzles/11",
                 "/puzzles/12"
             ],
-            "a pack holds no sub-packs, so the empty name adds nothing"
+            "a trailing slash names the same page"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn info_unnamed_collection_lists_only_the_levels_on_the_page() {
+    fn info_reads_a_collection_in_one_request() {
         let (server, site, stop) = mock(page_levels_handler());
         assert_eq!(
-            run(&site, info_cmd("t1024/"), &stop).unwrap(),
+            run(&site, info_cmd("t1024"), &stop).unwrap(),
             ExitCode::SUCCESS
         );
         assert_eq!(

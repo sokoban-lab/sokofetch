@@ -4,101 +4,85 @@
 //! and fetches levels as XSB. No wire format, URL shape or board encoding
 //! crosses this boundary, so `main` is unchanged when a site is added.
 //!
+//! Every site is addressed by a page URL and nothing else. That is what keeps
+//! the tool site-agnostic: there is no per-site shorthand for `main` or the
+//! user to learn, and no two sites can claim the same input.
+//!
 //! # Adding a site
 //!
 //! 1. Add `src/sites/<name>/` with an `impl Site`, following `sokobanonline` or
 //!    `letslogic`: `inspect`/`plan` list a collection, `fetch` returns one
 //!    level, `id_from_url` reads the id back out of a `; URL:` line.
-//! 2. Write `target` to claim only what the site can recognise — `Ok(None)` for
-//!    anything else, so the next site gets a turn. `Err` is for input that is
-//!    the site's own and is still wrong (a page on its host with a shape it
-//!    does not have), never for input that simply belongs elsewhere: [`resolve`]
-//!    asks every site in turn and stops at the first error.
+//! 2. Write `target` to claim only URLs on the site's own host — `Ok(None)` for
+//!    anything else, so the next site gets a turn. `Err` is for a URL on that
+//!    host with a shape the site does not have, never for input that simply
+//!    belongs elsewhere: [`resolve`] asks every site in turn and stops at the
+//!    first error.
 //! 3. Convert its board encoding to XSB and pass the result to
 //!    [`crate::xsb::validate`]. A board the format cannot express (a mechanism,
 //!    a co-op level) is an [`Outcome::Skip`] with [`SkipKind::Unsupported`], so
 //!    it is counted and reported instead of silently disappearing.
-//! 4. Register it in [`all`], narrowest first: the first site that claims an
-//!    input wins, so a site with a handful of path shapes goes before one that
-//!    treats any bare word as an author.
+//! 4. Register it in [`all`].
 //! 5. Record what the site stores and what its `robots.txt` allows in
-//!    `docs/api/<name>.md`.
+//!    `docs/api/<name>.md`, and add a row to the table in `README.md`.
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-use anyhow::bail;
+use anyhow::{bail, ensure};
 use indicatif::ProgressBar;
 
+pub mod game_sokoban;
 pub mod letslogic;
 pub mod sokobanonline;
 
 /// Every site this build knows, in the order an input is offered to them.
 ///
-/// Order matters: the first site that claims an input gets it. Let's Logic goes
-/// first because it only claims the two path shapes it actually has
-/// (`level/<id>`, `collection/<id>`), while Sokoban Online claims any bare path
-/// at all — as an author, a pack or a level. Anything the narrower site does
-/// not recognise falls through to the wider one.
+/// The order no longer decides anything: a site claims only URLs on its own
+/// host, so no input can be claimed twice. The list is kept in the order the
+/// sites were added.
 pub fn all(delay: Duration, timeout: Duration, stop: Arc<AtomicBool>) -> Vec<Box<dyn Site>> {
     vec![
+        Box::new(game_sokoban::GameSokoban::new(delay, timeout, stop.clone())),
         Box::new(letslogic::LetsLogic::new(delay, timeout, stop.clone())),
         Box::new(sokobanonline::SokobanOnline::new(delay, timeout, stop)),
     ]
 }
 
-/// Pick the site an input addresses. The first site that claims the input
-/// wins, so a site whose bare paths overlap an earlier one's has to be
-/// addressed by its page URL.
+/// Pick the site an input addresses: the one whose host the URL names.
 pub fn resolve<'a>(sites: &'a [Box<dyn Site>], input: &str) -> anyhow::Result<&'a dyn Site> {
+    let input = input.trim();
+    // The one input no site can say anything about, checked once here rather
+    // than in every site.
+    ensure!(!input.is_empty(), "empty input: paste a page URL");
     for site in sites {
         if site.target(input)?.is_some() {
             return Ok(site.as_ref());
         }
     }
     // A page URL already names its host, so pasting it again would not help;
-    // a bare path leaves the site open, and that is what the URL settles.
+    // anything else leaves the site open, and that is what the URL settles.
     if input.starts_with("http://") || input.starts_with("https://") {
         bail!("no supported site addresses {input:?}");
     }
     bail!("no supported site addresses {input:?}; paste the page URL instead")
 }
 
-/// How an input is addressed, before a site decides whether it is its own.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Address<'a> {
-    /// A bare path, e.g. `t1024/corner-set`.
-    Bare,
-    /// A page URL of the given host; the part after the host.
-    Owned(&'a str),
-    /// A URL of some other host.
-    Foreign,
-}
-
-/// Split an input into the part a site parses. `host` is matched without its
-/// `www.`, so both spellings of a site's own pages arrive as [`Address::Owned`]
-/// while every other host stays [`Address::Foreign`] and is not an error.
-pub fn address<'a>(input: &'a str, host: &str) -> Address<'a> {
-    let (rest, scheme) = ["https://", "http://"]
+/// The part of `input` after `host`, when `input` names that host — with or
+/// without a scheme, with or without `www.`.
+///
+/// `None` means "not this site", which is never an error: [`resolve`] asks
+/// every site in turn. A bare path belongs to no site at all, so there is no
+/// third case to report.
+pub fn address<'a>(input: &'a str, host: &str) -> Option<&'a str> {
+    let rest = ["https://", "http://"]
         .iter()
         .find_map(|scheme| input.strip_prefix(scheme))
-        .map_or((input, false), |rest| (rest, true));
-    let (rest, www) = match rest.strip_prefix("www.") {
-        Some(rest) => (rest, true),
-        None => (rest, false),
-    };
-    let (host_part, tail) = match rest.split_once('/') {
-        Some((host_part, tail)) => (host_part, tail),
-        None => (rest, ""),
-    };
-    if host_part == host {
-        Address::Owned(tail)
-    } else if scheme || www {
-        Address::Foreign
-    } else {
-        Address::Bare
-    }
+        .unwrap_or(input);
+    let rest = rest.strip_prefix("www.").unwrap_or(rest);
+    let (host_part, tail) = rest.split_once('/').unwrap_or((rest, ""));
+    (host_part == host).then_some(tail)
 }
 
 /// What an input addresses.
@@ -120,22 +104,11 @@ impl Target {
     }
 }
 
-/// A collection: a page, and which of its levels the input names.
+/// A collection: one page of a site, and everything below it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CollectionRef {
     /// Canonical path within the site, e.g. `t1024/corner-set`.
     pub path: String,
-    /// Which levels of the page it names.
-    pub scope: Scope,
-}
-
-/// Which levels of a page a target names.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Scope {
-    /// The page and everything below it.
-    All,
-    /// Only the levels that sit directly on the page, outside every group.
-    Page,
 }
 
 /// One level: enough to fetch it, and enough to name it.
@@ -303,8 +276,8 @@ pub trait Site {
     /// Name for the file header and for messages, e.g. `Sokoban Online`.
     fn name(&self) -> &'static str;
 
-    /// Parse an input into a target this site owns, or `None` when the input
-    /// is not addressed to it (another host, another path shape).
+    /// Parse a page URL into a target this site owns, or `None` when the URL
+    /// names another host.
     fn target(&self, input: &str) -> anyhow::Result<Option<Target>>;
 
     /// What a collection holds: its groups and the levels on its page. No
@@ -339,33 +312,62 @@ mod tests {
     }
 
     #[test]
-    fn resolve_returns_the_site_that_claims_the_input() {
+    fn resolve_returns_the_site_whose_host_the_url_names() {
         let known = sites();
-        let site = resolve(&known, "t1024/corner-set").unwrap();
-        assert_eq!(site.name(), "Sokoban Online");
-        let site = resolve(
-            &known,
-            "https://www.sokobanonline.com/play/community/t1024/corner-set",
-        )
-        .unwrap();
-        assert_eq!(site.name(), "Sokoban Online");
-        // the narrower site is asked first, so its own shapes reach it
-        let site = resolve(&known, "level/89411").unwrap();
-        assert_eq!(site.name(), "Let's Logic");
-        let site = resolve(&known, "https://www.letslogic.com/collection/632").unwrap();
-        assert_eq!(site.name(), "Let's Logic");
+        for (url, name) in [
+            (
+                "https://www.sokobanonline.com/play/community/t1024/corner-set",
+                "Sokoban Online",
+            ),
+            (
+                "https://www.sokobanonline.com/play/community/t1024",
+                "Sokoban Online",
+            ),
+            ("https://www.letslogic.com/level/89411", "Let's Logic"),
+            ("https://www.letslogic.com/collection/632", "Let's Logic"),
+            (
+                "https://game-sokoban.com/index.php?mode=level&lid=47697",
+                "game-sokoban.com",
+            ),
+            (
+                "https://game-sokoban.com/index.php?mode=catalog&cid=502",
+                "game-sokoban.com",
+            ),
+        ] {
+            assert_eq!(resolve(&known, url).unwrap().name(), name, "{url}");
+        }
     }
 
     #[test]
-    fn a_site_leaves_paths_it_does_not_recognise_to_the_next_one() {
+    fn a_scheme_and_www_are_optional_but_the_host_is_not() {
         let known = sites();
-        // `level` is Let's Logic's word only when an id follows it
-        let site = resolve(&known, "level").unwrap();
-        assert_eq!(site.name(), "Sokoban Online", "a bare `level` is an author");
-        // ... and a numeric author stays Sokoban Online's, since Let's Logic
-        // never claims a bare id
-        let site = resolve(&known, "89411").unwrap();
-        assert_eq!(site.name(), "Sokoban Online");
+        // the same page, spelled three ways
+        for url in [
+            "https://www.letslogic.com/level/89411",
+            "http://letslogic.com/level/89411",
+            "letslogic.com/level/89411",
+        ] {
+            assert_eq!(resolve(&known, url).unwrap().name(), "Let's Logic", "{url}");
+        }
+        // a host that only looks like a supported one is nobody's
+        for url in [
+            "https://letslogic.com.evil.test/level/89411",
+            "https://notletslogic.com/level/89411",
+        ] {
+            assert!(resolve(&known, url).is_err(), "{url}");
+        }
+    }
+
+    #[test]
+    fn a_bare_path_is_no_site_at_all() {
+        let known = sites();
+        // every site is addressed by URL, so a path has no host to settle it
+        for input in ["t1024/corner-set", "level/89411", "89411", "level"] {
+            let err = resolve(&known, input).err().unwrap();
+            let text = err.to_string();
+            assert!(text.contains("no supported site"), "{input}: {text}");
+            assert!(text.contains("paste the page URL"), "{input}: {text}");
+        }
     }
 
     #[test]
@@ -379,8 +381,8 @@ mod tests {
         assert!(text.contains("no supported site"), "{text}");
         // the input already named a host, so there is nothing to paste instead
         assert!(!text.contains("paste"), "{text}");
-        // a bare path leaves the site open, so that is the case worth advising
+        // an empty input is nobody's either
         let err = resolve(&known, "   ").err().unwrap();
-        assert!(err.to_string().contains("empty collection path"), "{err}");
+        assert!(err.to_string().contains("empty input"), "{err}");
     }
 }

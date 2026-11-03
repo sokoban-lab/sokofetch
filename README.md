@@ -1,29 +1,24 @@
 # sokofetch
 
 > [!WARNING]  
-> Neither site invites a crawler. Sokoban Online's `robots.txt` disallows `/api/`, and Let's
-> Logic's is a whitelist that excludes `/level/` and `/collection/` — the very pages this tool
-> reads. Keep fetches one-off, low-volume and personal-use, and do not redistribute the levels;
-> the copyright belongs to their authors.
+> None of the sites invites a crawler — each one's `robots.txt` says so in its own way, and the
+> table below says how. Keep fetches one-off, low-volume and personal-use, and do not
+> redistribute the levels; the copyright belongs to their authors.
 
 A CLI tool for fetching levels from Sokoban websites and exporting them as an [XSB] level
 collection.
+
+## Supported sites
+
+- [Sokoban Online](https://www.sokobanonline.com).
+- [Let's Logic](https://www.letslogic.com).
+- [game-sokoban.com](https://game-sokoban.com).
 
 ## Usage
 
 ```sh
 # Any supported site, by page URL
 sokofetch fetch <url>
-
-# Sokoban Online
-sokofetch fetch <username>                # Fetch the whole author, sub-packs merged.
-sokofetch fetch <username>/               # Fetch only the levels sitting on the page.
-sokofetch fetch <username>/<pack>         # Fetch one sub-pack.
-sokofetch fetch <username>/<pack>/<level> # Fetch one level, in a single request.
-
-# Let's Logic
-sokofetch fetch level/<level>             # Fetch one level.
-sokofetch fetch collection/<collection>   # Fetch a collection, one request per 100 levels.
 ```
 
 ## AI Disclosure

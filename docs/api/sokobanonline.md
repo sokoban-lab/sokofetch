@@ -337,22 +337,21 @@ outputs XSB-format `<slug>.txt` (progress bar + resumable after Ctrl-C interrupt
 map + trailing `Title:`/`Author:`/`URL:` metadata lines; supports membercontainer child packs;  
 **keeps only classic levels, skips all modern ones**.
 
-`cargo run -- info <slug>` prints the same structure without fetching levels: the sub-packs with  
+`cargo run -- info <url>` prints the same structure without fetching levels: the sub-packs with  
 their counts, plus the levels that sit directly on the page (§3.2.1) — always part of the  
 collection, no flag needed. `fetch` downloads both kinds; both come out of the listing itself, so  
 no sitemap scan (§3.5) is involved. `fetch --resume` skips the levels already in the output file  
-and appends the rest. A trailing slash addresses the levels on the page alone  
-(`fetch <slug>/`), which is how the collection without a name of its own is spelled.
+and appends the rest.
 
-A path ending in a level segment — `<slug>/<pack>/<id>_<slug>`, the tail of the level's own page  
+Both commands take the page URL and nothing else: `https://www.sokobanonline.com/play/community/…`.  
+The scheme, `www.` and the `/play/community/` prefix are dropped, a query or fragment is ignored,  
+and a trailing slash names the same page. Links to other collections (`/play/web-archive/…`) are  
+rejected — the CLI only knows `community/`.
+
+A URL ending in a level segment — `<slug>/<pack>/<id>_<slug>`, the tail of the level's own page  
 URL — fetches that one level: `GET /puzzles/{id}` (§3.3) is the only request, and the `pack`  
 object it returns names the collection the level belongs to. The API reports that pack without a  
 `path`, so the CLI derives `/play/<fullslug>` from the slug.
-
-Both commands also accept the page URL itself (`https://www.sokobanonline.com/play/community/…`):  
-the scheme, host and `/play/community/` prefix are dropped, and a query or fragment is ignored.  
-Links to other collections (`/play/web-archive/…`) are rejected — the CLI only knows  
-`community/`.
 
 ## 7. Compliance
 

@@ -65,16 +65,43 @@ impl Fetcher {
         retry_backoff: Duration,
         stop: Arc<AtomicBool>,
     ) -> Self {
+        Self::configured(delay, timeout, retry_backoff, stop, true)
+    }
+
+    /// A client that takes whatever certificate the host presents.
+    ///
+    /// game-sokoban.com answers with a **self-signed certificate that expired
+    /// in November 2022**, so verified TLS is not available there at all: the
+    /// choice is an unverified connection or none (docs/api/game-sokoban.md
+    /// §6). The setting belongs to one client, so every other site keeps full
+    /// verification, and nothing this tool asks for carries a credential.
+    pub fn with_unverified_tls(delay: Duration, timeout: Duration, stop: Arc<AtomicBool>) -> Self {
+        Self::configured(delay, timeout, Duration::from_secs(2), stop, false)
+    }
+
+    fn configured(
+        delay: Duration,
+        timeout: Duration,
+        retry_backoff: Duration,
+        stop: Arc<AtomicBool>,
+        verify_tls: bool,
+    ) -> Self {
+        let mut config = Agent::config_builder()
+            .timeout_connect(Some(Duration::from_secs(15)))
+            .timeout_global(Some(timeout))
+            .user_agent(USER_AGENT)
+            // 4xx/5xx must come back as Ok so the Retry-After header and
+            // the error body remain accessible.
+            .http_status_as_error(false);
+        if !verify_tls {
+            config = config.tls_config(
+                ureq::tls::TlsConfig::builder()
+                    .disable_verification(true)
+                    .build(),
+            );
+        }
         Self {
-            agent: Agent::config_builder()
-                .timeout_connect(Some(Duration::from_secs(15)))
-                .timeout_global(Some(timeout))
-                .user_agent(USER_AGENT)
-                // 4xx/5xx must come back as Ok so the Retry-After header and
-                // the error body remain accessible.
-                .http_status_as_error(false)
-                .build()
-                .new_agent(),
+            agent: config.build().new_agent(),
             delay,
             retry_backoff,
             stop,

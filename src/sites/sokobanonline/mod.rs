@@ -15,13 +15,13 @@ use anyhow::{Context, bail, ensure};
 use indicatif::ProgressBar;
 
 use super::{
-    Address, Collection, CollectionRef, Group, Level, LevelRef, Outcome, Plan, Scope, Site, Skip,
-    SkipKind, Target, Work, address,
+    Collection, CollectionRef, Group, Level, LevelRef, Outcome, Plan, Site, Skip, SkipKind, Target,
+    Work, address,
 };
 
-/// Host the collection paths and page URLs belong to.
+/// Host the page URLs belong to.
 const HOST: &str = "sokobanonline.com";
-/// Prefix collection paths are relative to.
+/// Prefix every page path carries.
 const PREFIX: &str = "play/community/";
 
 /// A client for one of the sites this tool understands.
@@ -65,40 +65,27 @@ impl Site for SokobanOnline {
         "Sokoban Online"
     }
 
-    /// `<author>`, `<author>/<pack>`, `<author>/` for the levels sitting
-    /// directly on the page, or `<author>[/<pack>]/<id>_<slug>` for one level —
-    /// or the page URL any of them appears in.
+    /// The page URL of an author, a pack or one level: `…/play/community/`
+    /// followed by `<author>[/<pack>][/<id>_<slug>]`.
     fn target(&self, input: &str) -> anyhow::Result<Option<Target>> {
         let trimmed = input.trim();
-        ensure!(!trimmed.is_empty(), "empty collection path");
-        let path = match address(trimmed, HOST) {
-            // A link to some other site: not ours to parse.
-            Address::Foreign => return Ok(None),
-            Address::Bare => trimmed,
-            Address::Owned(tail) => {
-                // A link may carry a query or a fragment; neither names a
-                // collection.
-                let tail = tail.split(['?', '#']).next().unwrap_or_default();
-                let path = tail.strip_prefix(PREFIX).ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "unsupported URL {trimmed:?}: expected https://www.{HOST}/{PREFIX}<path>"
-                    )
-                })?;
-                ensure!(
-                    !path.trim_end_matches('/').is_empty(),
-                    "unsupported URL {trimmed:?}: it names no collection"
-                );
-                path
-            }
+        let Some(tail) = address(trimmed, HOST) else {
+            return Ok(None);
         };
-        // A trailing slash names the empty collection, i.e. the levels sitting
-        // on the page itself. A pack holds no sub-packs, so there the empty
-        // name resolves to the pack's own levels — the same thing. A level is
-        // not a collection either, so the slash adds nothing there as well.
-        let (path, unnamed) = match path.strip_suffix('/') {
-            Some(rest) => (rest, true),
-            None => (path, false),
-        };
+        // A link may carry a query or a fragment; neither names a collection.
+        let tail = tail.split(['?', '#']).next().unwrap_or_default();
+        let path = tail.strip_prefix(PREFIX).ok_or_else(|| {
+            anyhow::anyhow!(
+                "unsupported URL {trimmed:?}: expected https://www.{HOST}/{PREFIX}<path>"
+            )
+        })?;
+        // A page is often linked with a trailing slash; it names the same
+        // collection either way.
+        let path = path.strip_suffix('/').unwrap_or(path);
+        ensure!(
+            !path.is_empty(),
+            "unsupported URL {trimmed:?}: it names no collection"
+        );
         ensure!(
             path.split('/').all(|segment| {
                 !segment.is_empty()
@@ -106,7 +93,7 @@ impl Site for SokobanOnline {
                         .chars()
                         .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
             }),
-            "invalid collection path {trimmed:?} (expected <author>[/<pack>][/<id>_<slug>], \
+            "invalid collection path {trimmed:?} (expected {PREFIX}<author>[/<pack>][/<id>_<slug>], \
              allowed characters [a-zA-Z0-9_-])"
         );
         let segments: Vec<&str> = path.split('/').collect();
@@ -115,13 +102,6 @@ impl Site for SokobanOnline {
         }
         Ok(Some(Target::Collection(CollectionRef {
             path: path.to_owned(),
-            // Only a single-segment path can name the unnamed collection; a
-            // pack's trailing slash adds nothing.
-            scope: if unnamed && segments.len() == 1 {
-                Scope::Page
-            } else {
-                Scope::All
-            },
         })))
     }
 
@@ -189,20 +169,12 @@ impl SokobanOnline {
     }
 
     /// A collection: its sub-packs' levels first, then the ones sitting on the
-    /// page itself, or only those when the target names the unnamed collection.
+    /// page itself.
     fn plan_collection(
         &self,
         target: &CollectionRef,
         progress: &ProgressBar,
     ) -> anyhow::Result<Plan> {
-        // The unnamed collection takes the page's own levels only, so the
-        // sub-packs are neither listed nor fetched.
-        if target.scope == Scope::Page {
-            let (pack, listing) = self.client.list_pack(&target.path, progress)?;
-            let collection = described(&pack, listing, &target.path);
-            let work = collection.own.iter().cloned().map(Work::Pending).collect();
-            return Ok(Plan { collection, work });
-        }
         let (pack, items) = self.client.fetch_pack(&target.path, progress)?;
         // `fetch` only needs what the file header prints; the groups are for
         // `info`, which reads them from `inspect`.
@@ -370,10 +342,9 @@ mod tests {
         Arc::new(AtomicBool::new(false))
     }
 
-    fn collection(path: &str, scope: Scope) -> Target {
+    fn collection(path: &str) -> Target {
         Target::Collection(CollectionRef {
             path: path.to_owned(),
-            scope,
         })
     }
 
@@ -392,80 +363,57 @@ mod tests {
     }
 
     #[test]
-    fn collection_paths_are_parsed_and_validated() {
-        assert_eq!(site("a"), collection("a", Scope::All));
-        assert_eq!(site(" a/b "), collection("a/b", Scope::All));
-        // the empty name after the slash is the collection that has none
-        assert_eq!(site("a/"), collection("a", Scope::Page));
-        assert_eq!(site(" a/ "), collection("a", Scope::Page));
-        // a pack holds no sub-packs, so its empty name resolves to itself
-        assert_eq!(site("a/b/"), collection("a/b", Scope::All));
-
-        // a trailing level segment addresses that level, not a collection
-        assert_eq!(
-            site("obyzz011/remakes/135023_morch"),
-            level("obyzz011/remakes", 135023, "morch")
-        );
-        assert_eq!(
-            site(" obyzz011/remakes/135023_morch/ "),
-            level("obyzz011/remakes", 135023, "morch")
-        );
-        // a level sitting directly on the author's page
-        assert_eq!(
-            site("obyzz011/135462_puzzle-error"),
-            level("obyzz011", 135462, "puzzle-error")
-        );
-        // the slug is decoration: the id alone addresses the same level
-        assert_eq!(
-            site("obyzz011/remakes/135023"),
-            level("obyzz011/remakes", 135023, "")
-        );
-        // ... but a level always needs an author in front of it
-        assert_eq!(site("135023"), collection("135023", Scope::All));
-    }
-
-    #[test]
-    fn invalid_paths_are_rejected() {
-        let site = SokobanOnline::new(Duration::ZERO, Duration::from_secs(5), stop());
-        for input in ["", " ", "/", "a//", "a b", "a/β"] {
-            assert!(site.target(input).is_err(), "{input:?} must be rejected");
-        }
-    }
-
-    #[test]
-    fn page_urls_address_the_same_things_as_paths() {
+    fn page_urls_address_a_collection_or_a_level() {
         let base = "https://www.sokobanonline.com/play/community";
 
-        assert_eq!(
-            site(&format!("{base}/obyzz011")),
-            collection("obyzz011", Scope::All)
-        );
-        // the empty name after the slash still means the levels on the page
-        assert_eq!(
-            site(&format!("{base}/obyzz011/")),
-            collection("obyzz011", Scope::Page)
-        );
+        assert_eq!(site(&format!("{base}/obyzz011")), collection("obyzz011"));
+        // a trailing slash names the same page
+        assert_eq!(site(&format!("{base}/obyzz011/")), collection("obyzz011"));
         assert_eq!(
             site(&format!("{base}/obyzz011/remakes")),
-            collection("obyzz011/remakes", Scope::All)
+            collection("obyzz011/remakes")
         );
         assert_eq!(
             site(&format!("{base}/obyzz011/remakes/135023_morch")),
             level("obyzz011/remakes", 135023, "morch")
         );
+        // a level sitting directly on the author's page
+        assert_eq!(
+            site(&format!("{base}/obyzz011/135462_puzzle-error")),
+            level("obyzz011", 135462, "puzzle-error")
+        );
+        // the slug is decoration: the id alone addresses the same level
+        assert_eq!(
+            site(&format!("{base}/obyzz011/remakes/135023")),
+            level("obyzz011/remakes", 135023, "")
+        );
         // http, no `www.`, a query or a fragment, and surrounding blanks
         assert_eq!(
             site("http://sokobanonline.com/play/community/obyzz011"),
-            collection("obyzz011", Scope::All)
+            collection("obyzz011")
         );
         assert_eq!(
             site(" https://www.sokobanonline.com/play/community/obyzz011?ref=list "),
-            collection("obyzz011", Scope::All)
+            collection("obyzz011")
         );
         assert_eq!(
             site(&format!("{base}/obyzz011/remakes#levels")),
-            collection("obyzz011/remakes", Scope::All)
+            collection("obyzz011/remakes")
         );
+    }
+
+    #[test]
+    fn invalid_urls_are_rejected() {
+        let site = SokobanOnline::new(Duration::ZERO, Duration::from_secs(5), stop());
+        for input in [
+            "https://www.sokobanonline.com/play/community/",
+            "https://www.sokobanonline.com/play/community/a//",
+            "https://www.sokobanonline.com/play/community/a b",
+            "https://www.sokobanonline.com/play/community/a/β",
+            "https://www.sokobanonline.com/",
+        ] {
+            assert!(site.target(input).is_err(), "{input:?} must be rejected");
+        }
     }
 
     #[test]
@@ -475,6 +423,9 @@ mod tests {
             "https://example.com/play/community/obyzz011",
             "http://www.letslogic.com/level/89411",
             "www.example.com/a",
+            // a path with no host at all belongs to no site
+            "t1024/corner-set",
+            "obyzz011",
         ] {
             assert_eq!(site.target(input).unwrap(), None, "{input:?}");
         }
@@ -502,15 +453,13 @@ mod tests {
     }
 
     #[test]
-    fn a_level_path_names_its_page_and_its_id() {
-        let Target::Level(level) = site("obyzz011/remakes/135023_morch") else {
+    fn a_level_url_names_its_page_and_its_id() {
+        let url = "https://www.sokobanonline.com/play/community/obyzz011/remakes/135023_morch";
+        let Target::Level(level) = site(url) else {
             panic!("expected a level target");
         };
         assert_eq!(level.path, "obyzz011/remakes/135023_morch");
-        assert_eq!(
-            level_url(&level.path),
-            "https://www.sokobanonline.com/play/community/obyzz011/remakes/135023_morch"
-        );
+        assert_eq!(level_url(&level.path), url);
         assert_eq!(level.id, "135023");
         assert_eq!(level.collection, "obyzz011/remakes");
     }
@@ -558,7 +507,6 @@ mod tests {
             .inspect(
                 &CollectionRef {
                     path: "t1024".into(),
-                    scope: Scope::All,
                 },
                 &ProgressBar::hidden(),
             )
@@ -595,7 +543,7 @@ mod tests {
             _ => Action::Respond(Response::plain(500, "unexpected target")),
         });
         let plan = site
-            .plan(&collection("t1024", Scope::All), &ProgressBar::hidden())
+            .plan(&collection("t1024"), &ProgressBar::hidden())
             .unwrap();
         let ids: Vec<&str> = plan
             .work
@@ -605,31 +553,6 @@ mod tests {
         assert_eq!(ids, ["11", "99"], "the sub-pack's levels, then the page's");
         assert_eq!(plan.collection.name, "t1024");
         assert_eq!(server.calls().len(), 2);
-    }
-
-    #[test]
-    fn plan_of_the_page_scope_skips_the_sub_packs() {
-        let (server, site) = mock(|_call, _target| {
-            Action::Respond(Response::json(
-                200,
-                wire_listing_loose(
-                    Some(wire_pack_counted("t1024", 2)),
-                    vec![wire_pack_item("community/t1024/corner-set")],
-                    1,
-                    vec![wire_puzzle_item(99)],
-                ),
-            ))
-        });
-        let plan = site
-            .plan(&collection("t1024", Scope::Page), &ProgressBar::hidden())
-            .unwrap();
-        let ids: Vec<&str> = plan
-            .work
-            .iter()
-            .map(|work| work.level().id.as_str())
-            .collect();
-        assert_eq!(ids, ["99"]);
-        assert_eq!(server.calls().len(), 1, "the sub-pack is not listed");
     }
 
     #[test]

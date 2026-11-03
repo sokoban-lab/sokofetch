@@ -358,3 +358,108 @@ pub fn wire_page(plates: &[String]) -> String {
         plates.join("\n")
     )
 }
+
+/// One card of a game-sokoban.com collection page, copied from a real page
+/// (docs/api/game-sokoban.md §3.3). The curated side captions the card with
+/// `level 01` and links through `mode=level`; uploads carry the author's own
+/// name in a `title` and link through `mode=ulevel`.
+pub fn wire_game_card(id: u64, title: &str, submitted: bool) -> String {
+    if submitted {
+        format!(
+            r#"<div class="catalog-item1"><div class="top1" title="{title}" >{title}</div><a href="/index.php?mode=ulevel&amp;lid={id}"><img src="http://resources.game-sokoban.com/pics/u_thumb_{id}.gif" width="171" height="136" alt="preview" title="{title}"></a><div class="bottom1 i-clearfix"></div></div>"#
+        )
+    } else {
+        format!(
+            r#"<div class="catalog-item1"><div class="top1 b-truncated">{title}</div><a href="/index.php?mode=level&amp;lid={id}" class="preview"><img src="http://resources.game-sokoban.com/pics/thumb_{id}.gif" width="171" height="136" alt="preview"></a><div class="bottom1 i-clearfix"></div></div>"#
+        )
+    }
+}
+
+/// A whole game-sokoban.com collection page: the breadcrumb that names the
+/// collection, the pager, the cards — and the "most popular" strip the site
+/// puts below them, which links to levels again and must not be read as cards.
+pub fn wire_game_page(name: &str, cards: &[String]) -> String {
+    format!(
+        r#"<html><body><div class="main-block"><div class="message"><div class="breadcrumb"><a href="/index.php?mode=catalogs">Collections</a> &#0187; {name}</div></div><div class="pager"><span class="pager-header1">Pages:</span> <span class="page-selected">[<span>1</span>]</span><br></div>{cards}<div class="most-popular"><a href="/index.php?mode=level&amp;lid=999">hot</a></div></div></body></html>"#,
+        cards = cards.join("")
+    )
+}
+
+/// The fields of one `getexactdata` reply, so a fixture can name only what the
+/// test is about. `rows` are run-length tokens, as the site writes them.
+#[derive(Default)]
+pub struct GameLevel<'a> {
+    pub id: u64,
+    pub number: u64,
+    pub total: u64,
+    pub name: &'a str,
+    pub cid: u64,
+    pub cname: &'a str,
+    pub author: &'a str,
+    /// The `best` attribute: `name,moves,player,country,pushes` entries joined
+    /// by `!`.
+    pub best: &'a str,
+    pub created: u64,
+    pub rows: &'a [&'a str],
+    pub boxes: &'a [usize],
+    pub player: usize,
+}
+
+/// A `getexactdata` reply: the `<l>` element and nothing else. `<am>` is
+/// derived from the rows, the way the site writes it.
+pub fn wire_game_level(level: GameLevel<'_>) -> String {
+    let width = level.rows.first().map_or(0, |row| game_cells(row).len());
+    let aims: Vec<usize> = level
+        .rows
+        .iter()
+        .enumerate()
+        .flat_map(|(y, row)| {
+            game_cells(row)
+                .into_iter()
+                .enumerate()
+                .filter(|(_, cell)| *cell == 'a')
+                .map(move |(x, _)| y * width + x)
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let rows: String = level
+        .rows
+        .iter()
+        .map(|row| format!("<r>{row}</r>"))
+        .collect();
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8" ?><l  id="{id}" number="{number}" total_levels="{total}" name="{name}" cid="{cid}" cname="{cname}" solution="" author="{author}" best="{best}" creation_date="{created}" tmark="0" best_page="1" status="0" comments="0" >{rows}<am>{aims}</am><b>{boxes}</b><mv>{player}</mv></l>"#,
+        id = level.id,
+        number = level.number,
+        total = level.total,
+        name = level.name,
+        cid = level.cid,
+        cname = level.cname,
+        author = level.author,
+        best = level.best,
+        created = level.created,
+        aims = aims
+            .iter()
+            .map(usize::to_string)
+            .collect::<Vec<_>>()
+            .join(","),
+        boxes = level
+            .boxes
+            .iter()
+            .map(usize::to_string)
+            .collect::<Vec<_>>()
+            .join(","),
+        player = level.player,
+    )
+}
+
+/// A run-length row as one character per cell.
+fn game_cells(row: &str) -> Vec<char> {
+    let mut cells = Vec::new();
+    for token in row.split(',') {
+        let tile = token.chars().next_back().expect("a token");
+        let count: usize = token[..token.len() - 1].parse().unwrap_or(1);
+        cells.extend(std::iter::repeat_n(tile, count));
+    }
+    cells
+}

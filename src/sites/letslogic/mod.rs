@@ -15,8 +15,8 @@ use anyhow::{bail, ensure};
 use indicatif::ProgressBar;
 
 use super::{
-    Address, Collection, CollectionRef, Level, LevelRef, Outcome, Plan, Scope, Site, Skip,
-    SkipKind, Target, Work, address,
+    Collection, CollectionRef, Level, LevelRef, Outcome, Plan, Site, Skip, SkipKind, Target, Work,
+    address,
 };
 
 /// Host the pages belong to.
@@ -48,46 +48,28 @@ impl Site for LetsLogic {
         "Let's Logic"
     }
 
-    /// `level/<id>` or `collection/<id>` — or the page URL either appears in.
-    /// A level's `/play` page is accepted too: it shows the same level, and it
-    /// is the URL the address bar holds while playing.
+    /// The page URL of a level or a collection, and nothing else. A level's
+    /// `/play` page is accepted too: it shows the same level, and it is the
+    /// URL the address bar holds while playing.
     fn target(&self, input: &str) -> anyhow::Result<Option<Target>> {
-        let trimmed = input.trim();
-        ensure!(!trimmed.is_empty(), "empty collection path");
-        let (path, owned) = match address(trimmed, HOST) {
-            // A link to some other site: not ours to parse.
-            Address::Foreign => return Ok(None),
-            Address::Bare => (trimmed, false),
-            Address::Owned(tail) => {
-                // A link may carry a query or a fragment; neither names a page.
-                let tail = tail.split(['?', '#']).next().unwrap_or_default();
-                (tail.trim_end_matches('/'), true)
-            }
+        let Some(tail) = address(input.trim(), HOST) else {
+            return Ok(None);
         };
-        let segments: Vec<&str> = path.split('/').collect();
-        // A site claims what it can recognise and leaves the rest alone: a bare
-        // path is only this site's when it has one of the two shapes the site
-        // actually has, so `t1024/corner-set` or an author named `level` pass
-        // through untouched. A page on this host, in contrast, was meant for
-        // this site whatever it turns out to be, so a wrong shape there is an
-        // error worth explaining.
-        let parsed = match segments.as_slice() {
-            ["level", id] | ["level", id, "play"] => Some(Target::Level(level_ref(id)?)),
-            ["collection", id] => Some(Target::Collection(CollectionRef {
+        // A link may carry a query or a fragment; neither names a page.
+        let tail = tail.split(['?', '#']).next().unwrap_or_default();
+        // A page on this host was meant for this site whatever it turns out to
+        // be, so a wrong shape there is an error worth explaining.
+        match tail
+            .trim_end_matches('/')
+            .split('/')
+            .collect::<Vec<_>>()
+            .as_slice()
+        {
+            ["level", id] | ["level", id, "play"] => Ok(Some(Target::Level(level_ref(id)?))),
+            ["collection", id] => Ok(Some(Target::Collection(CollectionRef {
                 path: format!("collection/{}", numeric(id, "collection")?),
-                // A collection holds no sub-collections, so there is no
-                // narrower scope to ask for.
-                scope: Scope::All,
-            })),
-            _ => None,
-        };
-        match (parsed, owned) {
-            (Some(target), _) => Ok(Some(target)),
-            (None, true) => bail!(
-                "unsupported page {trimmed:?}: expected https://www.{HOST}/level/<id> \
-                 or https://www.{HOST}/collection/<id>"
-            ),
-            (None, false) => Ok(None),
+            }))),
+            _ => bail!("unsupported page {input:?}: expected {}", expected()),
         }
     }
 
@@ -279,6 +261,11 @@ fn collection_url(id: &str) -> String {
     format!("https://www.{HOST}/collection/{id}")
 }
 
+/// The two page shapes this site is addressed by, for error messages.
+fn expected() -> String {
+    format!("https://www.{HOST}/level/<id> or https://www.{HOST}/collection/<id>")
+}
+
 fn level_url(id: &str) -> String {
     format!("https://www.{HOST}/level/{id}")
 }
@@ -315,12 +302,11 @@ mod tests {
     }
 
     #[test]
-    fn levels_and_collections_are_addressed_by_path_or_by_url() {
+    fn levels_and_collections_are_addressed_by_their_page_url() {
         for input in [
-            "level/89411",
-            " level/89411 ",
             "https://www.letslogic.com/level/89411",
             "http://letslogic.com/level/89411",
+            "  https://www.letslogic.com/level/89411  ",
             "https://www.letslogic.com/level/89411/",
             "https://www.letslogic.com/level/89411?ref=list#top",
             // the play page shows the same level, and is the URL the address
@@ -341,8 +327,8 @@ mod tests {
         }
 
         for input in [
-            "collection/632",
             "https://www.letslogic.com/collection/632",
+            "https://www.letslogic.com/collection/632/",
             "https://www.letslogic.com/collection/632?page=3&items=10",
         ] {
             let target = site(input)
@@ -351,7 +337,6 @@ mod tests {
             match target {
                 Target::Collection(collection) => {
                     assert_eq!(collection.path, "collection/632", "{input}");
-                    assert_eq!(collection.scope, Scope::All);
                 }
                 other => panic!("{input}: expected a collection, got {other:?}"),
             }
@@ -360,10 +345,14 @@ mod tests {
 
     #[test]
     fn paths_this_site_does_not_recognise_are_left_to_the_next_one() {
+        // no site takes a path without a host, so these reach `resolve` and get
+        // its generic "paste the page URL" rather than a message from here
         for input in [
             "t1024/corner-set",
             "level",
             "89411",
+            "level/89411",
+            "collection/632",
             "https://www.sokobanonline.com/play/community/t1024",
         ] {
             assert!(site(input).expect("no error").is_none(), "{input}");
@@ -374,11 +363,13 @@ mod tests {
     fn a_page_on_this_host_with_the_wrong_shape_is_an_error() {
         let err = site("https://www.letslogic.com/faq").unwrap_err();
         assert!(err.to_string().contains("expected"), "{err}");
-        let err = site("level/abc").unwrap_err();
+        let err = site("https://www.letslogic.com/level/abc").unwrap_err();
         assert!(err.to_string().contains("invalid level id"), "{err}");
-        let err = site("collection/6x2").unwrap_err();
+        let err = site("https://www.letslogic.com/collection/6x2").unwrap_err();
         assert!(err.to_string().contains("invalid collection id"), "{err}");
-        assert!(site("  ").is_err());
+        // an empty input is nobody's page; `resolve` names it before any site
+        // is asked
+        assert!(site("  ").unwrap().is_none());
     }
 
     #[test]
@@ -393,7 +384,6 @@ mod tests {
             .inspect(
                 &CollectionRef {
                     path: "collection/632".into(),
-                    scope: Scope::All,
                 },
                 &ProgressBar::hidden(),
             )
@@ -426,7 +416,6 @@ mod tests {
             .plan(
                 &Target::Collection(CollectionRef {
                     path: "collection/632".into(),
-                    scope: Scope::All,
                 }),
                 &ProgressBar::hidden(),
             )
@@ -471,7 +460,6 @@ mod tests {
             .plan(
                 &Target::Collection(CollectionRef {
                     path: "collection/632".into(),
-                    scope: Scope::All,
                 }),
                 &ProgressBar::hidden(),
             )
@@ -541,7 +529,6 @@ mod tests {
             .inspect(
                 &CollectionRef {
                     path: "collection/999".into(),
-                    scope: Scope::All,
                 },
                 &ProgressBar::hidden(),
             )
