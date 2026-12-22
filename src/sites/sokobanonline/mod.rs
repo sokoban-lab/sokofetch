@@ -22,7 +22,7 @@ use super::{
 /// Host the page URLs belong to.
 const HOST: &str = "sokobanonline.com";
 /// Prefix every page path carries.
-const PREFIX: &str = "play/community/";
+const PLAY: &str = "play/";
 
 /// A client for one of the sites this tool understands.
 pub struct SokobanOnline {
@@ -65,8 +65,10 @@ impl Site for SokobanOnline {
         "Sokoban Online"
     }
 
-    /// The page URL of an author, a pack or one level: `…/play/community/`
-    /// followed by `<author>[/<pack>][/<id>_<slug>]`.
+    /// The page URL of a collection, an author, a pack or one level:
+    /// `…/play/<path>`, where `<path>` is a full slug such as
+    /// `community/<author>[/<pack>]`, `web-archive/<author>/<pack>` or a
+    /// top-level collection like `adventure`.
     fn target(&self, input: &str) -> anyhow::Result<Option<Target>> {
         let trimmed = input.trim();
         let Some(tail) = address(trimmed, HOST) else {
@@ -74,9 +76,9 @@ impl Site for SokobanOnline {
         };
         // A link may carry a query or a fragment; neither names a collection.
         let tail = tail.split(['?', '#']).next().unwrap_or_default();
-        let path = tail.strip_prefix(PREFIX).ok_or_else(|| {
+        let path = tail.strip_prefix(PLAY).ok_or_else(|| {
             anyhow::anyhow!(
-                "unsupported URL {trimmed:?}: expected https://www.{HOST}/{PREFIX}<path>"
+                "unsupported URL {trimmed:?}: expected https://www.{HOST}/play/<collection>/<path>"
             )
         })?;
         // A page is often linked with a trailing slash; it names the same
@@ -93,7 +95,7 @@ impl Site for SokobanOnline {
                         .chars()
                         .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
             }),
-            "invalid collection path {trimmed:?} (expected {PREFIX}<author>[/<pack>][/<id>_<slug>], \
+            "invalid collection path {trimmed:?} (expected {PLAY}<collection>/<path>, \
              allowed characters [a-zA-Z0-9_-])"
         );
         let segments: Vec<&str> = path.split('/').collect();
@@ -128,8 +130,14 @@ impl Site for SokobanOnline {
     }
 
     fn id_from_url(&self, url: &str) -> Option<String> {
-        let path = url.strip_prefix(&format!("https://www.{HOST}/{PREFIX}"))?;
-        let tail = path.rsplit('/').next()?;
+        let tail = address(url.trim(), HOST)?;
+        let tail = tail.split(['?', '#']).next()?;
+        let path = tail.strip_suffix('/').unwrap_or(tail);
+        let rest = path.strip_prefix(PLAY)?;
+        if rest.is_empty() {
+            return None;
+        }
+        let tail = rest.rsplit('/').next()?;
         let id = tail.split('_').next()?;
         (!id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit())).then(|| id.to_owned())
     }
@@ -261,8 +269,8 @@ fn pack_of(puzzle: &api::Puzzle, collection: &str) -> api::Pack {
             .next()
             .unwrap_or(collection)
             .to_owned(),
-        full_slug: format!("community/{collection}"),
-        path: format!("/play/community/{collection}"),
+        full_slug: collection.to_owned(),
+        path: format!("/play/{collection}"),
         num_puzzles: None,
     })
 }
@@ -320,7 +328,7 @@ fn page_url(pack: &api::Pack) -> String {
 }
 
 fn level_url(path: &str) -> String {
-    format!("https://www.{HOST}/{PREFIX}{path}")
+    format!("https://www.{HOST}/{PLAY}{path}")
 }
 
 #[cfg(test)]
@@ -366,39 +374,109 @@ mod tests {
     fn page_urls_address_a_collection_or_a_level() {
         let base = "https://www.sokobanonline.com/play/community";
 
-        assert_eq!(site(&format!("{base}/obyzz011")), collection("obyzz011"));
+        assert_eq!(
+            site(&format!("{base}/obyzz011")),
+            collection("community/obyzz011")
+        );
         // a trailing slash names the same page
-        assert_eq!(site(&format!("{base}/obyzz011/")), collection("obyzz011"));
+        assert_eq!(
+            site(&format!("{base}/obyzz011/")),
+            collection("community/obyzz011")
+        );
         assert_eq!(
             site(&format!("{base}/obyzz011/remakes")),
-            collection("obyzz011/remakes")
+            collection("community/obyzz011/remakes")
         );
         assert_eq!(
             site(&format!("{base}/obyzz011/remakes/135023_morch")),
-            level("obyzz011/remakes", 135023, "morch")
+            level("community/obyzz011/remakes", 135023, "morch")
         );
         // a level sitting directly on the author's page
         assert_eq!(
             site(&format!("{base}/obyzz011/135462_puzzle-error")),
-            level("obyzz011", 135462, "puzzle-error")
+            level("community/obyzz011", 135462, "puzzle-error")
         );
         // the slug is decoration: the id alone addresses the same level
         assert_eq!(
             site(&format!("{base}/obyzz011/remakes/135023")),
-            level("obyzz011/remakes", 135023, "")
+            level("community/obyzz011/remakes", 135023, "")
         );
         // http, no `www.`, a query or a fragment, and surrounding blanks
         assert_eq!(
             site("http://sokobanonline.com/play/community/obyzz011"),
-            collection("obyzz011")
+            collection("community/obyzz011")
         );
         assert_eq!(
             site(" https://www.sokobanonline.com/play/community/obyzz011?ref=list "),
-            collection("obyzz011")
+            collection("community/obyzz011")
         );
         assert_eq!(
             site(&format!("{base}/obyzz011/remakes#levels")),
-            collection("obyzz011/remakes")
+            collection("community/obyzz011/remakes")
+        );
+    }
+
+    #[test]
+    fn web_archive_urls_address_an_author_a_pack_or_a_level() {
+        let base = "https://www.sokobanonline.com/play/web-archive";
+
+        assert_eq!(
+            site(&format!("{base}/marti-homs-caussa/device-based")),
+            collection("web-archive/marti-homs-caussa/device-based")
+        );
+        assert_eq!(
+            site(&format!("{base}/marti-homs-caussa/device-based/")),
+            collection("web-archive/marti-homs-caussa/device-based")
+        );
+        assert_eq!(
+            site(&format!("{base}/marti-homs-caussa")),
+            collection("web-archive/marti-homs-caussa")
+        );
+        assert_eq!(
+            site(&format!(
+                "{base}/marti-homs-caussa/device-based/86989_device-based-1"
+            )),
+            level(
+                "web-archive/marti-homs-caussa/device-based",
+                86989,
+                "device-based-1"
+            )
+        );
+        assert_eq!(
+            site(
+                " http://sokobanonline.com/play/web-archive/marti-homs-caussa/device-based?ref=list "
+            ),
+            collection("web-archive/marti-homs-caussa/device-based")
+        );
+    }
+
+    #[test]
+    fn top_level_collection_urls_are_collections_too() {
+        let base = "https://www.sokobanonline.com/play";
+
+        assert_eq!(site(&format!("{base}/adventure")), collection("adventure"));
+        assert_eq!(
+            site(&format!("{base}/just-for-fun")),
+            collection("just-for-fun")
+        );
+        assert_eq!(
+            site(&format!("{base}/deleted-puzzles")),
+            collection("deleted-puzzles")
+        );
+        // the community and archive roots are containers as well
+        assert_eq!(site(&format!("{base}/community")), collection("community"));
+        assert_eq!(site(&format!("{base}/community/")), collection("community"));
+        assert_eq!(
+            site(&format!("{base}/web-archive")),
+            collection("web-archive")
+        );
+        assert_eq!(
+            site(&format!("{base}/adventure/factory-i")),
+            collection("adventure/factory-i")
+        );
+        assert_eq!(
+            site(&format!("{base}/just-for-fun/26236_7x7")),
+            level("just-for-fun", 26236, "7x7")
         );
     }
 
@@ -406,8 +484,11 @@ mod tests {
     fn invalid_urls_are_rejected() {
         let site = SokobanOnline::new(Duration::ZERO, Duration::from_secs(5), stop());
         for input in [
-            "https://www.sokobanonline.com/play/community/",
+            "https://www.sokobanonline.com/play",
+            "https://www.sokobanonline.com/play/",
+            "https://www.sokobanonline.com/play//",
             "https://www.sokobanonline.com/play/community/a//",
+            "https://www.sokobanonline.com/play/web-archive/a b",
             "https://www.sokobanonline.com/play/community/a b",
             "https://www.sokobanonline.com/play/community/a/β",
             "https://www.sokobanonline.com/",
@@ -435,15 +516,15 @@ mod tests {
     fn unsupported_urls_say_what_was_expected() {
         let site = SokobanOnline::new(Duration::ZERO, Duration::from_secs(5), stop());
         let err = site
-            .target("https://www.sokobanonline.com/play/web-archive/a/b")
+            .target("https://www.sokobanonline.com/other/a/b")
             .unwrap_err();
         assert!(
             err.to_string()
-                .contains("expected https://www.sokobanonline.com/play/community/<path>"),
+                .contains("expected https://www.sokobanonline.com/play/<collection>/<path>"),
             "{err:#}"
         );
         let err = site
-            .target("https://www.sokobanonline.com/play/community/")
+            .target("https://www.sokobanonline.com/play/")
             .unwrap_err();
         assert!(err.to_string().contains("names no collection"), "{err:#}");
         assert!(
@@ -458,10 +539,10 @@ mod tests {
         let Target::Level(level) = site(url) else {
             panic!("expected a level target");
         };
-        assert_eq!(level.path, "obyzz011/remakes/135023_morch");
+        assert_eq!(level.path, "community/obyzz011/remakes/135023_morch");
         assert_eq!(level_url(&level.path), url);
         assert_eq!(level.id, "135023");
-        assert_eq!(level.collection, "obyzz011/remakes");
+        assert_eq!(level.collection, "community/obyzz011/remakes");
     }
 
     #[test]
@@ -471,6 +552,8 @@ mod tests {
         assert_eq!(site.id_from_url(url).as_deref(), Some("1"));
         let url = "https://www.sokobanonline.com/play/community/t1024/135023";
         assert_eq!(site.id_from_url(url).as_deref(), Some("135023"));
+        let url = "https://www.sokobanonline.com/play/web-archive/marti-homs-caussa/device-based/86989_device-based-1";
+        assert_eq!(site.id_from_url(url).as_deref(), Some("86989"));
         assert_eq!(site.id_from_url("https://example.com/level/89411"), None);
         assert_eq!(site.id_from_url("https://example.com/x/abc_def"), None);
     }
@@ -506,7 +589,7 @@ mod tests {
         let collection = site
             .inspect(
                 &CollectionRef {
-                    path: "t1024".into(),
+                    path: "community/t1024".into(),
                 },
                 &ProgressBar::hidden(),
             )
@@ -543,7 +626,7 @@ mod tests {
             _ => Action::Respond(Response::plain(500, "unexpected target")),
         });
         let plan = site
-            .plan(&collection("t1024"), &ProgressBar::hidden())
+            .plan(&collection("community/t1024"), &ProgressBar::hidden())
             .unwrap();
         let ids: Vec<&str> = plan
             .work
@@ -563,7 +646,7 @@ mod tests {
         });
         let plan = site
             .plan(
-                &level("obyzz011/remakes", 135023, "morch"),
+                &level("community/obyzz011/remakes", 135023, "morch"),
                 &ProgressBar::hidden(),
             )
             .unwrap();
@@ -587,14 +670,58 @@ mod tests {
         let (_server, site) = mock(|_call, _target| Action::Respond(Response::json(404, "{}")));
         let err = site
             .plan(
-                &level("obyzz011/remakes", 135023, "morch"),
+                &level("community/obyzz011/remakes", 135023, "morch"),
                 &ProgressBar::hidden(),
             )
             .unwrap_err();
         assert!(
             err.to_string()
-                .contains("level not found: obyzz011/remakes/135023_morch"),
+                .contains("level not found: community/obyzz011/remakes/135023_morch"),
             "{err:#}"
+        );
+    }
+
+    #[test]
+    fn web_archive_packs_are_listed_and_fetched_under_their_root() {
+        let (server, site) = mock(|_call, target| match target {
+            "/packs/by-path/web-archive/marti-homs-caussa/device-based?page=1" => {
+                Action::Respond(Response::json(
+                    200,
+                    wire_listing(
+                        Some(serde_json::json!({
+                            "packid": 977,
+                            "name": "Device-based",
+                            "fullslug": "web-archive/marti-homs-caussa/device-based",
+                            "path": "/play/web-archive/marti-homs-caussa/device-based",
+                            "numpuzzles": 1
+                        })),
+                        vec![wire_puzzle_item(86989)],
+                        1,
+                    ),
+                ))
+            }
+            _ => Action::Respond(Response::plain(500, "unexpected target")),
+        });
+        let plan = site
+            .plan(
+                &collection("web-archive/marti-homs-caussa/device-based"),
+                &ProgressBar::hidden(),
+            )
+            .unwrap();
+        assert_eq!(plan.collection.name, "Device-based");
+        assert_eq!(
+            plan.collection.page,
+            "https://www.sokobanonline.com/play/web-archive/marti-homs-caussa/device-based"
+        );
+        assert_eq!(plan.work.len(), 1);
+        assert_eq!(plan.work[0].level().id, "86989");
+        assert_eq!(
+            plan.work[0].level().collection,
+            "web-archive/marti-homs-caussa/device-based"
+        );
+        assert_eq!(
+            server.calls(),
+            ["/packs/by-path/web-archive/marti-homs-caussa/device-based?page=1"]
         );
     }
 
@@ -605,7 +732,7 @@ mod tests {
             _ => Action::Respond(Response::plain(500, "unexpected target")),
         });
         let outcome = site
-            .fetch(&LevelRef::new("11", "t1024", "p11 (11)"))
+            .fetch(&LevelRef::new("11", "community/t1024", "p11 (11)"))
             .unwrap();
         match outcome {
             Outcome::Level(level, board) => {
@@ -638,7 +765,7 @@ mod tests {
         for (kind, design, locked, expected) in cases {
             let (_server, site) = mock(move |_call, _target| detail(11, kind, design, locked));
             let outcome = site
-                .fetch(&LevelRef::new("11", "t1024", "p11 (11)"))
+                .fetch(&LevelRef::new("11", "community/t1024", "p11 (11)"))
                 .unwrap();
             match outcome {
                 Outcome::Skip(level, skip) => {
@@ -654,7 +781,7 @@ mod tests {
     fn a_failing_level_fetch_is_an_error_not_a_skip() {
         let (_server, site) = mock(|_call, _target| Action::Respond(Response::plain(403, "no")));
         assert!(
-            site.fetch(&LevelRef::new("11", "t1024", "p11 (11)"))
+            site.fetch(&LevelRef::new("11", "community/t1024", "p11 (11)"))
                 .is_err()
         );
     }

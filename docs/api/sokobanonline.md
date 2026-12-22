@@ -61,15 +61,18 @@ Some other endpoints (leaderboards etc.) use cursor pagination instead (`?cursor
 ### 3.2 `GET /api/v1/packs/by-path/{fullslug}?page=N` ✅ Verified
 
 Fetch a pack's level list by its path (an author page is itself a pack: `community/{author-slug}`).
+The same endpoint serves every `/play/` root: `adventure`, `just-for-fun`, `deleted-puzzles`, the
+community, and imported web archives (`web-archive/{author}/{pack}`; their authors are container
+packs holding the individual packs).
 
-- `fullslug` = `community/soko7734`
+- `fullslug` = `community/soko7734`, `adventure`, or `web-archive/marti-homs-caussa/device-based`
 - `meta.total` in the response is the pack's total level count; `data.items` holds 30 entries per page
 - `data.kind` is decided **by whether the pack owns child packs**, not by its `packtype`:  
   `"packs"` (items are child-pack summaries with `packid`/`name`/`fullslug`/`path`/`numpuzzles`)  
   when `numpacks > 0`, otherwise `"puzzles"` (items are level summaries with `puzzleid`).  
   A `membercontainer` author with **no** child packs therefore returns `"puzzles"`  
   (observed for `soko7734`: `packtype=membercontainer`, `numpacks=0`, `kind=puzzles`).  
-  The Rust CLI scrapes each child pack of a `"packs"` page (one level of nesting).
+  The Rust CLI descends into every child pack of a `"packs"` page, recursively.
 - ⚠️ A pack can own **both** child packs and its own puzzles: `kind="packs"` lists the child  
   packs in `data.items` and those puzzles in `data.loose`. See §3.2.1.
 
@@ -114,7 +117,7 @@ Fetch a pack's level list by its path (an author page is itself a pack: `communi
 | `isjustforfun`   | bool   | false (excluded from rankings)                                                    |
 | `awardsplacings` | bool   | true                                                                              |
 | `bests`          | int[3] | Three integers (gold/silver/bronze tiers, presumably move-count thresholds)       |
-| `publisheddate`  | string | ISO 8601 UTC, 2023-08-18 → 2026-10-20, no nulls                                   |
+| `publisheddate`  | string? | ISO 8601 UTC, 2023-08-18 → 2026-10-20; `null` on imported web archives           |
 | `position`       | int    | Position within pack 1..N, no duplicates                                          |
 | `guestlocked`    | bool   | false (no guest locks in this pack)                                               |
 
@@ -176,7 +179,7 @@ Complete data for a single level. Additional fields beyond §3.2:
 | `design`                                     | string  | **The board itself** (encoding in §4), two formats depending on `puzzletype`            |
 | `designhash`                                 | string  | Content hash (= og:image thumbnail path segment)                                        |
 | `description` / `creditsname` / `creditsurl` | string? | null (empty in all observations)                                                        |
-| `author`                                     | object  | Here includes `userid` (40644) + `displayname` + `slug`                                 |
+| `author`                                     | object? | Here includes `userid` (40644) + `displayname` + `slug`; `null` on imported web archives |
 | `pack`                                       | object  | Includes `parent` and `ancestors`, full hierarchy                                       |
 | `numplay`                                    | int     | Play count (27…, ≥ numsolve)                                                            |
 | `numfavorite`                                | int     | 0                                                                                       |
@@ -343,10 +346,10 @@ collection, no flag needed. `fetch` downloads both kinds; both come out of the l
 no sitemap scan (§3.5) is involved. `fetch --resume` skips the levels already in the output file  
 and appends the rest.
 
-Both commands take the page URL and nothing else: `https://www.sokobanonline.com/play/community/…`.  
-The scheme, `www.` and the `/play/community/` prefix are dropped, a query or fragment is ignored,  
-and a trailing slash names the same page. Links to other collections (`/play/web-archive/…`) are  
-rejected — the CLI only knows `community/`.
+Both commands take the page URL and nothing else: `https://www.sokobanonline.com/play/…`. The
+scheme, `www.` and the `/play/` prefix are dropped, leaving the full slug (`community/…`,
+`web-archive/…`, `adventure`, `just-for-fun`, `deleted-puzzles`, …); a query or fragment is ignored,
+and a trailing slash names the same page.
 
 A URL ending in a level segment — `<slug>/<pack>/<id>_<slug>`, the tail of the level's own page  
 URL — fetches that one level: `GET /puzzles/{id}` (§3.3) is the only request, and the `pack`  

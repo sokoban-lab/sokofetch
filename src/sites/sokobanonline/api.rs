@@ -157,9 +157,9 @@ pub struct Puzzle {
     pub width: Option<u32>,
     #[serde(default)]
     pub height: Option<u32>,
-    /// ISO 8601 UTC timestamp.
+    /// ISO 8601 UTC timestamp; imported web archives carry no date.
     #[serde(default, rename = "publisheddate")]
-    pub published_date: String,
+    pub published_date: Option<String>,
     #[serde(default, rename = "guestlocked")]
     pub guest_locked: bool,
     #[serde(default)]
@@ -182,7 +182,7 @@ impl Puzzle {
 
     /// The date part of `published_date`, e.g. `2023-08-18`.
     pub fn publish_date(&self) -> Option<&str> {
-        let date = self.published_date.split('T').next()?;
+        let date = self.published_date.as_deref()?.split('T').next()?;
         (!date.is_empty()).then_some(date)
     }
 }
@@ -214,10 +214,13 @@ fn split_items(items: Vec<ListItem>) -> Listing {
     listing
 }
 
-/// `community/<path>` -> `<path>`. Everything this tool fetches lives under
-/// `community/`, so the prefix is redundant in user-facing output.
+/// Drop the top-level collection from a full slug for user-facing output:
+/// `community/t1024` and `web-archive/author/pack` become `t1024` and
+/// `author/pack`.
 pub fn display_path(full_slug: &str) -> &str {
-    full_slug.strip_prefix("community/").unwrap_or(full_slug)
+    full_slug
+        .split_once('/')
+        .map_or(full_slug, |(_, rest)| rest)
 }
 
 /// Sequential, rate-limited API client shared across the fetch phases.
@@ -279,9 +282,9 @@ impl Client {
         progress: &ProgressBar,
     ) -> anyhow::Result<(Pack, Vec<PuzzleItem>)> {
         match self.fetch_pack_inner(path, progress) {
-            Err(err) if err.downcast_ref::<NotFound>().is_some() => bail!(
-                "author/pack not found: {path} (https://www.sokobanonline.com/play/community/{path})"
-            ),
+            Err(err) if err.downcast_ref::<NotFound>().is_some() => {
+                bail!("author/pack not found: {path} (https://www.sokobanonline.com/play/{path})")
+            }
             other => other,
         }
     }
@@ -291,19 +294,22 @@ impl Client {
         path: &str,
         progress: &ProgressBar,
     ) -> anyhow::Result<(Pack, Vec<PuzzleItem>)> {
-        let (pack, listing) = self.fetch_listing(&format!("community/{path}"), path, progress)?;
+        self.collect_pack(path, path, progress)
+    }
+
+    fn collect_pack(
+        &self,
+        full_slug: &str,
+        label: &str,
+        progress: &ProgressBar,
+    ) -> anyhow::Result<(Pack, Vec<PuzzleItem>)> {
+        let (pack, listing) = self.fetch_listing(full_slug, label, progress)?;
         let mut items = Vec::new();
-        // Container page: collect the puzzles of every sub-pack (one level deep).
+        // Container page: collect the puzzles of every sub-pack, recursively.
         for sub in &listing.packs {
             let label = format!("{} ({})", display_path(&sub.full_slug), sub.name);
-            let (_, sub_listing) = self.fetch_listing(&sub.full_slug, &label, progress)?;
-            if !sub_listing.packs.is_empty() {
-                bail!(
-                    "pack {} holds sub-packs more than one level deep, which is not supported",
-                    sub.full_slug
-                );
-            }
-            items.extend(sub_listing.puzzles);
+            let (_, sub_items) = self.collect_pack(&sub.full_slug, &label, progress)?;
+            items.extend(sub_items);
         }
         // Then the page's own levels: on a page without sub-packs the listing
         // returns them as items, on a container as `loose`.
@@ -315,10 +321,10 @@ impl Client {
     /// List one collection: the pack plus its direct puzzles or sub-packs,
     /// without fetching puzzle details.
     pub fn list_pack(&self, path: &str, progress: &ProgressBar) -> anyhow::Result<(Pack, Listing)> {
-        match self.list(&format!("community/{path}"), path, progress) {
-            Err(err) if err.downcast_ref::<NotFound>().is_some() => bail!(
-                "author/pack not found: {path} (https://www.sokobanonline.com/play/community/{path})"
-            ),
+        match self.list(path, path, progress) {
+            Err(err) if err.downcast_ref::<NotFound>().is_some() => {
+                bail!("author/pack not found: {path} (https://www.sokobanonline.com/play/{path})")
+            }
             other => other,
         }
     }
@@ -389,7 +395,7 @@ impl Client {
     }
 }
 
-/// `/play/community/<slug>` -> `community/<slug>`.
+/// `/play/<slug>` -> `<slug>`.
 fn path_to_fullslug(path: &str) -> String {
     path.strip_prefix("/play/")
         .unwrap_or(path)
@@ -468,6 +474,12 @@ mod tests {
         assert!(puzzle.publish_date().is_none());
         assert!(!puzzle.guest_locked);
         assert!(puzzle.author.is_none());
+        let null_date: Puzzle = serde_json::from_str(
+            r#"{ "puzzleid": 3, "name": "x", "path": "/p", "puzzletype": "classic", "design": "",
+                 "publisheddate": null }"#,
+        )
+        .unwrap();
+        assert!(null_date.publish_date().is_none());
     }
 
     #[test]
@@ -666,17 +678,19 @@ mod tests {
         let (server, client) =
             server_with(|_call, _target| Action::Respond(Response::json(404, "{}")));
         let err = client
-            .fetch_pack("ghost", &ProgressBar::hidden())
+            .fetch_pack("community/ghost", &ProgressBar::hidden())
             .unwrap_err();
         assert!(
-            err.to_string().contains("author/pack not found: ghost"),
+            err.to_string()
+                .contains("author/pack not found: community/ghost"),
             "{err:#}"
         );
         let err = client
-            .list_pack("ghost", &ProgressBar::hidden())
+            .list_pack("community/ghost", &ProgressBar::hidden())
             .unwrap_err();
         assert!(
-            err.to_string().contains("author/pack not found: ghost"),
+            err.to_string()
+                .contains("author/pack not found: community/ghost"),
             "{err:#}"
         );
         assert_eq!(server.calls().len(), 2);
@@ -703,7 +717,9 @@ mod tests {
                 wire_listing(Some(wire_pack("t1024")), items, 3),
             ))
         });
-        let (pack, items) = client.fetch_pack("t1024", &ProgressBar::hidden()).unwrap();
+        let (pack, items) = client
+            .fetch_pack("community/t1024", &ProgressBar::hidden())
+            .unwrap();
         assert_eq!(pack.name, "t1024");
         let ids: Vec<i64> = items.into_iter().map(|p| p.puzzle_id).collect();
         assert_eq!(ids, [11, 12, 13]);
@@ -721,10 +737,11 @@ mod tests {
             ))
         });
         let err = client
-            .list_pack("t1024", &ProgressBar::hidden())
+            .list_pack("community/t1024", &ProgressBar::hidden())
             .unwrap_err();
         assert!(
-            err.to_string().contains("author/pack not found: t1024"),
+            err.to_string()
+                .contains("author/pack not found: community/t1024"),
             "{err:#}"
         );
     }
@@ -740,7 +757,7 @@ mod tests {
             Action::Respond(Response::json(200, data))
         });
         let err = client
-            .fetch_pack("t1024", &ProgressBar::hidden())
+            .fetch_pack("community/t1024", &ProgressBar::hidden())
             .unwrap_err();
         assert!(
             err.to_string().contains("pack metadata missing on page 2"),
@@ -770,7 +787,9 @@ mod tests {
             };
             Action::Respond(Response::json(200, data))
         });
-        let (_, items) = client.fetch_pack("t1024", &ProgressBar::hidden()).unwrap();
+        let (_, items) = client
+            .fetch_pack("community/t1024", &ProgressBar::hidden())
+            .unwrap();
         let ids: Vec<i64> = items.into_iter().map(|p| p.puzzle_id).collect();
         assert_eq!(ids, [21, 22, 11], "the sub-packs' levels, then the page's");
         assert!(
@@ -781,31 +800,29 @@ mod tests {
     }
 
     #[test]
-    fn sub_packs_beyond_one_level_are_rejected() {
+    fn nested_sub_packs_are_collected_recursively() {
         let (server, client) = server_with(|call, _target| {
-            let data = if call == 0 {
-                wire_listing(
+            let data = match call {
+                0 => wire_listing(
                     Some(wire_pack("t1024")),
                     vec![wire_pack_item("community/t1024/corner-set")],
                     1,
-                )
-            } else {
-                wire_listing(
+                ),
+                1 => wire_listing(
                     Some(wire_pack("corner-set")),
                     vec![wire_pack_item("community/t1024/corner-set/inner")],
                     1,
-                )
+                ),
+                _ => wire_listing(Some(wire_pack("inner")), vec![wire_puzzle_item(33)], 1),
             };
             Action::Respond(Response::json(200, data))
         });
-        let err = client
-            .fetch_pack("t1024", &ProgressBar::hidden())
-            .unwrap_err();
-        assert!(
-            err.to_string().contains("more than one level deep"),
-            "{err:#}"
-        );
-        assert_eq!(server.calls().len(), 2);
+        let (_, items) = client
+            .fetch_pack("community/t1024", &ProgressBar::hidden())
+            .unwrap();
+        let ids: Vec<i64> = items.into_iter().map(|p| p.puzzle_id).collect();
+        assert_eq!(ids, [33]);
+        assert_eq!(server.calls().len(), 3);
     }
 
     #[test]
@@ -848,7 +865,9 @@ mod tests {
             };
             Action::Respond(Response::json(200, data))
         });
-        let (_, items) = client.fetch_pack("t1024", &ProgressBar::hidden()).unwrap();
+        let (_, items) = client
+            .fetch_pack("community/t1024", &ProgressBar::hidden())
+            .unwrap();
         let ids: Vec<i64> = items.iter().map(|p| p.puzzle_id).collect();
         assert_eq!(ids, [21, 99], "the sub-pack's levels, then the loose one");
         assert_eq!(
@@ -869,9 +888,56 @@ mod tests {
                 wire_listing(Some(wire_pack("t1024")), vec![wire_puzzle_item(11)], 1),
             ))
         });
-        let (_, items) = client.fetch_pack("t1024", &ProgressBar::hidden()).unwrap();
+        let (_, items) = client
+            .fetch_pack("community/t1024", &ProgressBar::hidden())
+            .unwrap();
         let ids: Vec<i64> = items.iter().map(|p| p.puzzle_id).collect();
         assert_eq!(ids, [11]);
+    }
+
+    #[test]
+    fn web_archive_packs_fetch_by_their_full_slug() {
+        let (server, client) = server_with(|_call, target| match target {
+            "/packs/by-path/web-archive/marti-homs-caussa/device-based?page=1" => {
+                Action::Respond(Response::json(
+                    200,
+                    wire_listing(
+                        Some(serde_json::json!({
+                            "packid": 977,
+                            "name": "Device-based",
+                            "fullslug": "web-archive/marti-homs-caussa/device-based",
+                            "path": "/play/web-archive/marti-homs-caussa/device-based",
+                            "numpuzzles": 1
+                        })),
+                        vec![wire_puzzle_item(86989)],
+                        1,
+                    ),
+                ))
+            }
+            _ => Action::Respond(Response::plain(500, "unexpected target")),
+        });
+        let (pack, items) = client
+            .fetch_pack(
+                "web-archive/marti-homs-caussa/device-based",
+                &ProgressBar::hidden(),
+            )
+            .unwrap();
+        assert_eq!(pack.name, "Device-based");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].puzzle_id, 86989);
+        assert_eq!(
+            server.calls(),
+            ["/packs/by-path/web-archive/marti-homs-caussa/device-based?page=1"]
+        );
+    }
+
+    #[test]
+    fn display_path_drops_the_top_level_collection() {
+        assert_eq!(display_path("community/t1024"), "t1024");
+        assert_eq!(
+            display_path("web-archive/marti-homs-caussa/device-based"),
+            "marti-homs-caussa/device-based"
+        );
     }
 
     #[test]
@@ -887,7 +953,9 @@ mod tests {
                 ),
             ))
         });
-        let (_, listing) = client.list_pack("t1024", &ProgressBar::hidden()).unwrap();
+        let (_, listing) = client
+            .list_pack("community/t1024", &ProgressBar::hidden())
+            .unwrap();
         assert_eq!(listing.loose.len(), 1);
         assert_eq!(listing.loose[0].label(), "p99 (99)");
     }

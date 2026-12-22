@@ -920,9 +920,9 @@ mod tests {
             run(&site, Command::Fetch(args), &stop).unwrap(),
             ExitCode::SUCCESS
         );
-        let text = std::fs::read_to_string("a-b.txt").expect("default output file");
+        let text = std::fs::read_to_string("community-a-b.txt").expect("default output file");
         assert!(text.contains("Title: p11\n"));
-        let _ = std::fs::remove_file("a-b.txt");
+        let _ = std::fs::remove_file("community-a-b.txt");
     }
 
     /// One valid, one modern, one guest-locked and one unparseable puzzle.
@@ -1527,7 +1527,7 @@ Author: T1024
         let err = run(&site, fetch_cmd(MORCH, &out), &stop).unwrap_err();
         assert!(
             err.to_string()
-                .contains("level not found: obyzz011/remakes/135023_morch"),
+                .contains("level not found: community/obyzz011/remakes/135023_morch"),
             "{err:#}"
         );
         assert_eq!(server.calls(), ["/puzzles/135023"], "404 is not retried");
@@ -1593,7 +1593,7 @@ Author: T1024
         let err = run(&site, info_cmd(MORCH), &stop).unwrap_err();
         assert!(
             err.to_string()
-                .contains("level not found: obyzz011/remakes/135023_morch"),
+                .contains("level not found: community/obyzz011/remakes/135023_morch"),
             "{err:#}"
         );
     }
